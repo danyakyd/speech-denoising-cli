@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Распознаем чистые, зашумлённые и обработанные WAV одной моделью faster-whisper.
 Для расчёта WER нужны эталонные расшифровки (проверенные человеком).
 Автоматические расшифровки используются как результаты распознавания.
@@ -9,10 +8,12 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import re
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
+from statistics import fmean
 
 
 def normalize(text: str) -> list[str]:
@@ -68,42 +69,82 @@ def write_csv(path: Path, fields: list[str], rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def summarize_wer(index: dict, counts: dict) -> tuple[list[dict], list[dict]]:
-    """Готовит сводку WER по условиям шума и список примеров для прослушивания.
-    В сводку попадают записи, для которых WER рассчитан во всех четырёх
-    вариантах. Для каждого варианта суммирует ошибки и делит их на общее
-    число эталонных слов. В списке для прослушивания сравнивает каждый
-    доступный обработанный вариант с его зашумлённой версией.
-    """
-    variants = ("clean", "noisy", "first_0p5s", "vad_pauses")
-    totals = defaultdict(lambda: [0, 0, 0])
-    candidates = []
+VARIANTS = ("clean", "noisy", "first_0p5s", "vad_pauses")
+QUALITY_FIELDS = ("pesq_noisy", "stoi_noisy", "pesq_output", "stoi_output")
+MIX_FIELDS = ("input_snr_db_measured", "noise_file", "noise_start_sample", "noise_length_samples")
 
+
+def load_metrics(path: Path) -> dict:
+    """Индексирует оба метода отдельно для каждой фразы, типа шума и SNR."""
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        return {
+            (r["sample_id"], r["noise_type"], r["snr_db_requested"], r["method"]): r
+            for r in csv.DictReader(file)
+        }
+
+
+def paired_quality(first: dict, vad: dict) -> dict:
+    """Возвращает PESQ и STOI только для двух полных результатов с общей смесью."""
+    try:
+        values = {
+            "noisy": (float(first["pesq_noisy"]), float(first["stoi_noisy"])),
+            "first_0p5s": (float(first["pesq_output"]), float(first["stoi_output"])),
+            "vad_pauses": (float(vad["pesq_output"]), float(vad["stoi_output"])),
+        }
+        if values["noisy"] != (float(vad["pesq_noisy"]), float(vad["stoi_noisy"])):
+            return {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+    if not all(math.isfinite(x) for pair in values.values() for x in pair):
+        return {}
+    return values
+
+
+def matched_samples(index: dict, counts: dict, metrics: dict) -> tuple[list[dict], list[dict]]:
+    """Отбирает записи один раз для сводки, прослушивания и анализа расхождений."""
+    with_quality = any(
+        r.get(k) not in (None, "") for r in metrics.values() for k in QUALITY_FIELDS
+    )
+    if not with_quality:
+        print("Нет PESQ/STOI. Сводка содержит только WER.")
+    rows, candidates = [], []
     for sample, noise, snr, variant in sorted(counts):
         if variant != "noisy":
             continue
 
-        keys = [
-            (sample, "", "", "clean"),
-            *((sample, noise, snr, method) for method in variants[1:]),
-        ]
-        if all(key in counts for key in keys):
-            for key, method in zip(keys, variants):
-                errors, words = counts[key]
-                total = totals[noise, snr, method]
-                total[0] += errors
-                total[1] += words
-                total[2] += 1
-
-        if keys[0] not in index:
+        clean = (sample, "", "", "clean")
+        noisy, first, vad = [(sample, noise, snr, method) for method in VARIANTS[1:]]
+        keys = (clean, noisy, first, vad)
+        if not all(key in counts and key in index for key in keys):
+            continue
+        if metrics:
+            if any(metrics.get(k, {}).get("status") != "ok" for k in (first, vad)):
+                continue
+            if any(metrics[first].get(k) != metrics[vad].get(k) for k in MIX_FIELDS):
+                continue
+        quality = paired_quality(metrics[first], metrics[vad]) if with_quality else {}
+        if with_quality and not quality:
             continue
 
-        noisy_key = (sample, noise, snr, "noisy")
-        noisy_errors, words = counts[noisy_key]
-        for key in keys[2:]:
-            if key not in counts:
-                continue
+        for key in keys:
+            errors, words = counts[key]
+            pesq, stoi = quality.get(key[3], ("", ""))
+            rows.append({
+                "sample_id": sample,
+                "noise_type": noise,
+                "snr_db": snr,
+                "variant": key[3],
+                "word_errors": errors,
+                "reference_words": words,
+                "wer": round(errors / words, 6),
+                "pesq": pesq,
+                "stoi": stoi,
+            })
 
+        noisy_errors, words = counts[noisy]
+        for key in (first, vad):
             delta = counts[key][0] - noisy_errors
             outcome = "improved" if delta < 0 else "worsened" if delta > 0 else "unchanged"
             candidates.append({
@@ -113,24 +154,35 @@ def summarize_wer(index: dict, counts: dict) -> tuple[list[dict], list[dict]]:
                 "method": key[3],
                 "outcome": outcome,
                 "wer_change": round(delta / words, 6),
-                "clean_wav": index[keys[0]]["wav"],
-                "noisy_wav": index[noisy_key]["wav"],
+                "clean_wav": index[clean]["wav"],
+                "noisy_wav": index[noisy]["wav"],
                 "output_wav": index[key]["wav"],
             })
+    return rows, candidates
 
-    summary = [
-        {
+
+def summarize(rows: list[dict]) -> list[dict]:
+    """Считает WER по всем словам, PESQ и STOI усредняет по тем же записям."""
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row["noise_type"], row["snr_db"], row["variant"]].append(row)
+
+    summary = []
+    for (noise, snr, variant), group in sorted(groups.items()):
+        errors = sum(r["word_errors"] for r in group)
+        words = sum(r["reference_words"] for r in group)
+        summary.append({
             "noise_type": noise,
             "snr_db": snr,
-            "variant": method,
-            "samples": samples,
+            "variant": variant,
+            "samples": len(group),
             "word_errors": errors,
             "reference_words": words,
             "wer": round(errors / words, 6),
-        }
-        for (noise, snr, method), (errors, words, samples) in sorted(totals.items())
-    ]
-    return summary, candidates
+            "pesq": round(fmean(r["pesq"] for r in group), 4) if group[0]["pesq"] != "" else "",
+            "stoi": round(fmean(r["stoi"] for r in group), 4) if group[0]["stoi"] != "" else "",
+        })
+    return summary
 
 
 def main() -> None:
@@ -218,11 +270,18 @@ def main() -> None:
             (r["sample_id"], r["noise_type"], r["snr_db"], r["variant"]): r
             for r in hypotheses
         }
-        summary, candidates = summarize_wer(hyp_index, counts)
+        metric_index = load_metrics(args.results / "metrics.csv")
+        matched, candidates = matched_samples(hyp_index, counts, metric_index)
+        scores = ["word_errors", "reference_words", "wer", "pesq", "stoi"]
+        write_csv(
+            args.results / "paired_metrics.csv",
+            ["sample_id", "noise_type", "snr_db", "variant", *scores],
+            matched,
+        )
         write_csv(
             args.results / "wer_summary.csv",
-            ["noise_type", "snr_db", "variant", "samples", "word_errors", "reference_words", "wer"],
-            summary,
+            ["noise_type", "snr_db", "variant", "samples", *scores],
+            summarize(matched),
         )
         write_csv(
             args.results / "listening_candidates.csv",
@@ -231,32 +290,22 @@ def main() -> None:
             candidates,
         )
 
-        metric_index = {}
-        metrics_path = args.results / "metrics.csv"
-        if metrics_path.exists():
-            with metrics_path.open(encoding="utf-8-sig", newline="") as f:
-                for r in csv.DictReader(f):
-                    key = (r["sample_id"], r["noise_type"], r["snr_db_requested"], r["method"])
-                    metric_index[key] = r
-
         divergences = []
-        for sample, noise, snr, method in sorted(metric_index):
-            m = metric_index[(sample, noise, snr, method)]
-            out = hyp_index.get((sample, noise, snr, method))
-            noisy_h = hyp_index.get((sample, noise, snr, "noisy"))
-            if not out or not noisy_h or out["wer"] == "" or noisy_h["wer"] == "":
+        for candidate in candidates:
+            if candidate["outcome"] != "worsened":
                 continue
-
-            wer_worse = (
-                counts[sample, noise, snr, method][0]
-                > counts[sample, noise, snr, "noisy"][0]
-            )
+            sample, noise = candidate["sample_id"], candidate["noise_type"]
+            snr, method = candidate["snr_db"], candidate["method"]
+            key = (sample, noise, snr, method)
+            m = metric_index.get(key, {})
+            out = hyp_index[key]
+            noisy_h = hyp_index[sample, noise, snr, "noisy"]
             metric_names = [
                 k for k in ("pesq", "stoi")
                 if m.get(f"{k}_output") and m.get(f"{k}_noisy")
                 and float(m[f"{k}_output"]) > float(m[f"{k}_noisy"])
             ]
-            if wer_worse and metric_names:
+            if metric_names:
                 divergences.append({
                     "sample_id": sample,
                     "noise_type": noise,
@@ -279,7 +328,11 @@ def main() -> None:
                         ("Зашумлённая запись", *sf.read(noisy_path)),
                         ("После шумоподавления", *sf.read(out_path)),
                     ]
-                    noise_label = {"white": "белый шум", "pink": "розовый шум"}.get(noise, noise)
+                    noise_label = {
+                        "white": "белый шум",
+                        "pink": "розовый шум",
+                        "straffic": "уличный шум DEMAND STRAFFIC",
+                    }.get(noise, noise)
                     method_label = {
                         "first_0p5s": "оценка по первым 0,5 с",
                         "vad_pauses": "оценка по паузам VAD",
@@ -309,6 +362,7 @@ def main() -> None:
             json.dumps({"count": len(divergences), "plots_written": plots_written}, indent=2),
             encoding="utf-8",
         )
+        print(f"Полных сравнений по условиям шума — {len(matched) // len(VARIANTS)}.")
         scored = sum(r["wer"] != "" for r in hypotheses)
         print(f"Число вариантов с рассчитанным WER — {scored}. Таблица: {args.results / 'wer.csv'}")
         print(
