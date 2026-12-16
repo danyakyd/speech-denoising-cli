@@ -15,16 +15,9 @@ import soundfile as sf
 
 from scripts.issue3_common import METHODS, write_csv
 from speech_denoise.cli import first_window
-from speech_denoise.io import TARGET_SR, load_wav, save_wav
+from speech_denoise.io import load_wav, save_wav
 from speech_denoise.spectral import NoUsableWindowsError, spectral_subtraction
 from speech_denoise.vad import NoPausesError, Segment, noise_pauses
-
-
-def write_wav(path: Path, audio: np.ndarray, sr: int) -> np.ndarray:
-    """Возвращает для PESQ/STOI именно те отсчёты WAV, которые получит ASR."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    save_wav(str(path), audio, sr)
-    return sf.read(path, dtype="float32")[0]
 
 
 def colored_noise(n: int, kind: str, rng: np.random.Generator) -> np.ndarray:
@@ -98,17 +91,6 @@ def seed_for(file_id: str, noise: str, snr: int | None = None) -> int:
     return int.from_bytes(digest[:8], "little")
 
 
-def load_straffic(path: Path) -> np.ndarray:
-    """Читает один канал STRAFFIC_16k без пересчёта частоты и смешивания каналов."""
-    with sf.SoundFile(path) as wav:
-        if wav.format not in ("WAV", "WAVEX") or wav.channels != 1 or wav.samplerate != TARGET_SR:
-            raise ValueError("Для DEMAND нужен один монофайл WAV из STRAFFIC_16k (16 кГц)")
-        audio = wav.read(dtype="float32")
-    if not audio.size or not np.isfinite(audio).all():
-        raise ValueError(f"Пустая или повреждённая запись DEMAND: {path}")
-    return audio
-
-
 def noise_conditions(
     sample_id: str, n: int, levels: list[int], traffic: np.ndarray | None
 ) -> Iterator[tuple[str, int, np.ndarray, int | None]]:
@@ -155,11 +137,11 @@ def run_experiment(
     if not files or not levels:
         raise ValueError("Задайте хотя бы одну запись и один уровень SNR")
     levels = list(dict.fromkeys(levels))
-    traffic = load_straffic(demand_wav) if demand_wav else None
+    traffic = load_wav(demand_wav, strict=True)[0] if demand_wav else None
     rows = []
-    missed = Counter()
+    missed: Counter[tuple[str, int]] = Counter()
     for src in files:
-        clean, sr = load_wav(str(src))
+        clean, sr = load_wav(src)
         if not clean.size or not np.isfinite(clean).all():
             raise ValueError(f"Пустая или повреждённая запись: {src}")
         sample_id = src.stem
@@ -172,8 +154,8 @@ def run_experiment(
             first, vad, pauses, note = filter_pair(noisy, sr)
             missed[kind, level] += int(vad is None)
             if reference is None:
-                reference = write_wav(output / "clean" / name, clean, sr)
-            saved_noisy = write_wav(output / "noisy" / case / name, noisy, sr)
+                reference = save_wav(output / "clean" / name, clean, sr, read_back=True)
+            saved_noisy = save_wav(output / "noisy" / case / name, noisy, sr, read_back=True)
             before = snr_db(scaled_clean, noisy)
             pesq_noisy, stoi_noisy = quality_scores(reference, saved_noisy, sr)
             common = {
@@ -195,7 +177,8 @@ def run_experiment(
                 if enhanced is None:
                     row.update(status="no_usable_vad_pause", notes=note)
                 else:
-                    saved = write_wav(output / "processed" / case / method / name, enhanced, sr)
+                    target = output / "processed" / case / method / name
+                    saved = save_wav(target, enhanced, sr, read_back=True)
                     after = snr_db(scaled_clean, enhanced)
                     pesq_out, stoi_out = quality_scores(reference, saved, sr)
                     row.update(
