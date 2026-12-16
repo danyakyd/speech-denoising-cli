@@ -1,11 +1,11 @@
-"""Проверка парного эксперимента без загрузки Silero и без реализации фильтра #1."""
+"""Проверки эксперимента и отчётов без загрузки моделей и фильтра из #1."""
 
 import csv
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import soundfile as sf
@@ -126,6 +126,21 @@ class ExperimentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "короче"):
             list(experiment.noise_conditions("a", 100, [0], np.ones(99)))
 
+    def test_invalid_signal_never_reaches_filter(self):
+        for invalid in (np.zeros(4), np.full(4, np.nan), np.ones(3), np.array([])):
+            with self.subTest(signal=invalid), self.assertRaises(ValueError):
+                experiment.mix_at_snr(np.ones(4), invalid, 0)
+
+    def test_invalid_filter_output_is_not_a_missing_pause(self):
+        for invalid in (np.full(16, np.nan), np.ones((16, 2)), None):
+            with (
+                self.subTest(output=invalid),
+                patch.object(experiment, "spectral_subtraction", return_value=invalid),
+                patch.object(experiment, "noise_pauses", return_value=[]),
+                self.assertRaisesRegex(ValueError, "фильтр"),
+            ):
+                experiment.filter_pair(np.ones(16), TARGET_SR)
+
     def test_synthetic_only_still_works(self):
         cases = list(experiment.noise_conditions("a", 100, [5, 10], None))
         self.assertEqual([kind for kind, *_ in cases], ["white", "white", "pink", "pink"])
@@ -148,6 +163,11 @@ class ScoringTest(unittest.TestCase):
                         "pesq_output": pesq, "stoi_output": "0.7",
                     }
         self.vad = ("a", "straffic", "0", "vad_pauses")
+
+    def test_word_errors_ignore_case_punctuation_and_yo(self):
+        self.assertEqual(score.word_errors("Ёж идёт!", "еж идет"), (0, 2))
+        self.assertEqual(score.word_errors("Раз два три", "раз три четыре"), (2, 3))
+        self.assertEqual(score.word_errors("Раз два", ""), (2, 2))
 
     def test_weighted_wer_and_mean_quality_use_the_same_samples(self):
         rows, candidates = score.matched_samples(self.index, self.counts, self.metrics)
@@ -180,3 +200,43 @@ class ScoringTest(unittest.TestCase):
         rows, _ = score.matched_samples(self.index, self.counts, {})
         self.assertEqual(len(rows), 8)
         self.assertTrue(all(r["pesq"] == r["stoi"] == "" for r in score.summarize(rows)))
+
+    def test_only_worse_wer_with_better_quality_produces_a_plot(self):
+        rows, candidates = score.matched_samples(self.index, self.counts, self.metrics)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(score, "plot_example") as plot:
+            score.write_reports(Path(tmp), rows, candidates)
+            examples = read_csv(Path(tmp) / "divergence_examples.csv")
+            self.assertEqual(len(examples), 1)
+            self.assertEqual(examples[0]["improved_metrics"], "pesq;stoi")
+            self.assertEqual(examples[0]["method"], "vad_pauses")
+            plot.assert_called_once()
+
+
+class ScoringCliTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "clean").mkdir()
+        for sample in ("a", "b"):
+            (self.root / "clean" / f"{sample}.wav").touch()
+        self.refs = self.root / "refs.csv"
+
+    def test_invalid_reference_rows(self):
+        for data in ("a,раз\na,два", "a,раз\n a ,два", "a", "a,!!!", ",текст", "a,раз,два"):
+            self.refs.write_text("sample_id,reference_text\n" + data, encoding="utf-8")
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                score.load_refs(self.refs)
+
+    def test_partial_references_keep_unscored_hypotheses_out_of_wer(self):
+        self.refs.write_text("sample_id,reference_text\na,раз два\nb,\n", encoding="utf-8")
+        whisper = Mock()
+        whisper.WhisperModel.return_value.transcribe.return_value = ([Mock(text="раз")], None)
+        args = ["score", str(self.root), "--references", str(self.refs)]
+        with patch.object(sys, "argv", args), patch.dict(sys.modules, faster_whisper=whisper):
+            score.main()
+        self.assertEqual(len(read_csv(self.root / "asr_transcripts.csv")), 2)
+        row, = read_csv(self.root / "wer.csv")
+        self.assertEqual((row["sample_id"], row["word_errors"], row["reference_words"]), ("a", "1", "2"))
+        self.assertEqual(row["wer"], "0.5")
+        self.assertEqual(read_csv(self.root / "wer_summary.csv"), [])
