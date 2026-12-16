@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import math
 import warnings
@@ -14,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from scripts.issue3_common import METHODS, write_csv
 from speech_denoise.cli import first_window
 from speech_denoise.io import TARGET_SR, load_wav, save_wav
 from speech_denoise.spectral import NoUsableWindowsError, spectral_subtraction
@@ -28,51 +28,43 @@ def write_wav(path: Path, audio: np.ndarray, sr: int) -> np.ndarray:
 
 
 def colored_noise(n: int, kind: str, rng: np.random.Generator) -> np.ndarray:
-    """Генерирует n отсчётов белого или розового шума.
-
-    Для розового шума ослабляет высокие частоты в спектре белого шума
-    и восстанавливает сигнал обратным преобразованием Фурье.
-    """
+    """Для розового шума амплитуда спектра убывает как 1/√f."""
     x = rng.standard_normal(n)
-    if kind == "white":
-        return x.astype(np.float32)
-    if kind != "pink":
+    if kind == "pink":
+        spectrum = np.fft.rfft(x)
+        spectrum[0] = 0
+        spectrum[1:] /= np.sqrt(np.fft.rfftfreq(n)[1:])
+        x = np.fft.irfft(spectrum, n=n)
+    elif kind != "white":
         raise ValueError(f"Неизвестный тип шума: {kind}")
+    return x.astype(np.float32)
 
-    spec = np.fft.rfft(x)
-    freq = np.fft.rfftfreq(n)
-    spec[1:] /= np.sqrt(np.maximum(freq[1:], 1.0 / n))
-    spec[0] = 0
-    y = np.fft.irfft(spec, n=n)
-    return y.astype(np.float32)
+
+def power(audio: np.ndarray) -> float:
+    """Средняя мощность сигнала с накоплением в float64."""
+    return float(np.mean(np.square(audio, dtype=np.float64)))
 
 
 def mix_at_snr(
     clean: np.ndarray, noise: np.ndarray, snr_db: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Подбирает амплитуду шума для заданного SNR в децибелах.
-    При необходимости ослабляет оба сигнала одинаково, чтобы пиковая
-    амплитуда их суммы не превышала 0,98. Возвращает речь и шум отдельно.
-    """
-    speech_rms = float(np.sqrt(np.mean(clean.astype(np.float64) ** 2)))
-    noise_rms = float(np.sqrt(np.mean(noise.astype(np.float64) ** 2)))
-    if noise_rms < 1e-12 or speech_rms < 1e-12:
-        raise ValueError("Нельзя задать SNR: сигнал речи или шума практически равен нулю")
-    noise = noise * (speech_rms / (10 ** (snr_db / 20)) / noise_rms)
+    """Масштабирует шум до заданного SNR и вместе с речью ограничивает пик смеси."""
+    if not clean.size or clean.shape != noise.shape:
+        raise ValueError("Для SNR нужны непустые сигналы одинаковой длины")
+    speech_rms, noise_rms = math.sqrt(power(clean)), math.sqrt(power(noise))
+    if not all(math.isfinite(x) and x >= 1e-12 for x in (speech_rms, noise_rms)):
+        raise ValueError("Нельзя задать SNR для тишины или некорректного сигнала")
+    noise = noise * (speech_rms / 10 ** (snr_db / 20) / noise_rms)
     peak = float(np.max(np.abs(clean + noise)))
-    scale = min(1.0, 0.98 / max(peak, 1e-12))
+    scale = 0.98 / peak if peak > 0.98 else 1.0
     return (clean * scale).astype(np.float32), (noise * scale).astype(np.float32)
 
 
 def snr_db(reference: np.ndarray, estimate: np.ndarray) -> float:
-    """Считает отношение мощности эталона к мощности ошибки в децибелах.
-    Ошибка — это разность между чистым эталоном и сравниваемым сигналом.
-    После шумоподавления она включает остаточный шум и искажения речи.
-    """
-    err = reference - estimate
-    p = float(np.mean(reference.astype(np.float64) ** 2))
-    q = float(np.mean(err.astype(np.float64) ** 2))
-    return 10 * math.log10(max(p, 1e-15) / max(q, 1e-15))
+    """После обработки ошибка включает остаточный шум и искажения речи."""
+    signal = max(power(reference), 1e-15)
+    error = max(power(reference - estimate), 1e-15)
+    return 10 * math.log10(signal / error)
 
 
 def quality_scores(
@@ -142,7 +134,10 @@ def filter_pair(
 
     def apply_filter(intervals: list[Segment]) -> np.ndarray:
         # Изолируем входы на случай, если фильтр меняет массив на месте.
-        return spectral_subtraction(noisy.copy(), sr, intervals)
+        result = spectral_subtraction(noisy.copy(), sr, intervals)
+        if result is None or result.shape != noisy.shape or not np.isfinite(result).all():
+            raise ValueError("Некорректный результат фильтра: проверьте форму и отсчёты сигнала")
+        return result
 
     first = apply_filter(first_window(noisy, sr))
     pauses = []
@@ -158,83 +153,72 @@ def filter_pair(
 def run_experiment(
     files: list[Path], output: Path, levels: list[int], demand_wav: Path | None = None
 ) -> None:
-    """Проводит эксперимент для каждой записи, типа шума и уровня SNR.
-    Применяет один фильтр с двумя способами оценки шума: по первым
-    0.5 секунды и по паузам, которые нашёл VAD. Сохраняет WAV,
-    таблицу метрик и шаблон для эталонных расшифровок. Если пригодных
-    пауз нет, фиксирует причину в таблице и пропускает обработку по VAD.
-    """
+    """Сохраняет WAV и метрики обоих методов, включая пропуски VAD."""
+    if not files or not levels:
+        raise ValueError("Задайте хотя бы одну запись и один уровень SNR")
+    levels = list(dict.fromkeys(levels))
     traffic = load_straffic(demand_wav) if demand_wav else None
     rows = []
+    missed = Counter()
     for src in files:
         clean, sr = load_wav(str(src))
+        if not clean.size or not np.isfinite(clean).all():
+            raise ValueError(f"Пустая или повреждённая запись: {src}")
         sample_id = src.stem
+        name = f"{sample_id}.wav"
         reference = None
         for kind, level, noise, start in noise_conditions(sample_id, len(clean), levels, traffic):
             scaled_clean, scaled_noise = mix_at_snr(clean, noise, level)
             noisy = scaled_clean + scaled_noise
             case = f"{kind}_snr{level}"
-            first, vad, pauses, pause_note = filter_pair(noisy, sr)
+            first, vad, pauses, note = filter_pair(noisy, sr)
+            missed[kind, level] += int(vad is None)
             if reference is None:
-                reference = write_wav(output / "clean" / f"{sample_id}.wav", clean, sr)
-            saved_noisy = write_wav(output / "noisy" / case / f"{sample_id}.wav", noisy, sr)
+                reference = write_wav(output / "clean" / name, clean, sr)
+            saved_noisy = write_wav(output / "noisy" / case / name, noisy, sr)
             before = snr_db(scaled_clean, noisy)
             pesq_noisy, stoi_noisy = quality_scores(reference, saved_noisy, sr)
-
-            for method, enhanced in (("first_0p5s", first), ("vad_pauses", vad)):
-                after = pesq_out = stoi_out = ""
-                if enhanced is not None:
-                    if len(enhanced) != len(noisy):
-                        raise ValueError(f"Фильтр изменил длину записи {sample_id}")
-                    target = output / "processed" / case / method / f"{sample_id}.wav"
-                    saved_output = write_wav(target, enhanced, sr)
+            common = {
+                "sample_id": sample_id,
+                "source": src.name,
+                "noise_type": kind,
+                "noise_file": demand_wav.name if demand_wav and start is not None else "",
+                "noise_start_sample": start,
+                "noise_length_samples": len(noise),
+                "snr_db_requested": level,
+                "pause_count": len(pauses),
+                "pause_duration_sec": round(sum(p.n_samples for p in pauses) / sr, 3),
+                "input_snr_db_measured": round(before, 3),
+                "pesq_noisy": pesq_noisy,
+                "stoi_noisy": stoi_noisy,
+            }
+            for method, enhanced in zip(METHODS, (first, vad)):
+                row = {**common, "method": method}
+                if enhanced is None:
+                    row.update(status="no_usable_vad_pause", notes=note)
+                else:
+                    saved = write_wav(output / "processed" / case / method / name, enhanced, sr)
                     after = snr_db(scaled_clean, enhanced)
-                    pesq_out, stoi_out = quality_scores(reference, saved_output, sr)
+                    pesq_out, stoi_out = quality_scores(reference, saved, sr)
+                    row.update(
+                        status="ok", output_snr_db_measured=round(after, 3),
+                        snr_change_db=round(after - before, 3),
+                        pesq_output=pesq_out, stoi_output=stoi_out, notes="",
+                    )
+                rows.append(row)
 
-                rows.append({
-                    "sample_id": sample_id,
-                    "source": src.name,
-                    "noise_type": kind,
-                    "noise_file": demand_wav.name if demand_wav and start is not None else "",
-                    "noise_start_sample": start,
-                    "noise_length_samples": len(noise),
-                    "snr_db_requested": level,
-                    "method": method,
-                    "status": "ok" if enhanced is not None else "no_usable_vad_pause",
-                    "pause_count": len(pauses),
-                    "pause_duration_sec": round(sum(p.n_samples for p in pauses) / sr, 3),
-                    "input_snr_db_measured": round(before, 3),
-                    "output_snr_db_measured": round(after, 3) if after != "" else "",
-                    "snr_change_db": round(after - before, 3) if after != "" else "",
-                    "pesq_noisy": pesq_noisy,
-                    "stoi_noisy": stoi_noisy,
-                    "pesq_output": pesq_out,
-                    "stoi_output": stoi_out,
-                    "notes": "" if enhanced is not None else pause_note,
-                })
-
-    with (output / "metrics.csv").open("w", newline="", encoding="utf-8-sig") as file:
-        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
-
-    missed = Counter(
-        (r["noise_type"], r["snr_db_requested"])
-        for r in rows if r["status"] == "no_usable_vad_pause"
+    write_csv(output / "metrics.csv", rows[0].keys(), rows)
+    summary = [
+        {"noise_type": kind, "snr_db": level, "samples": len(files),
+         "ok": len(files) - count, "no_usable_vad_pause": count}
+        for (kind, level), count in sorted(missed.items())
+    ]
+    write_csv(output / "vad_summary.csv", summary[0].keys(), summary)
+    write_csv(
+        output / "transcripts_template.csv",
+        ["sample_id", "reference_text", "speaker_id", "has_initial_pause", "notes"],
+        ({"sample_id": src.stem} for src in files),
     )
-    with (output / "vad_summary.csv").open("w", newline="", encoding="utf-8-sig") as file:
-        writer = csv.writer(file)
-        writer.writerow(["noise_type", "snr_db", "samples", "ok", "no_usable_vad_pause"])
-        for kind, level in sorted({(r["noise_type"], r["snr_db_requested"]) for r in rows}):
-            count = missed[kind, level]
-            writer.writerow([kind, level, len(files), len(files) - count, count])
-
-    with (output / "transcripts_template.csv").open(
-        "w", newline="", encoding="utf-8-sig"
-    ) as file:
-        writer = csv.writer(file)
-        writer.writerow(["sample_id", "reference_text", "speaker_id", "has_initial_pause", "notes"])
-        writer.writerows((src.stem, "", "", "", "") for src in files)
 
 
 def main() -> None:
@@ -251,8 +235,7 @@ def main() -> None:
         help="уровни SNR в децибелах (по умолчанию 0, 5 и 10)",
     )
     args = parser.parse_args()
-    levels = list(dict.fromkeys(args.snr))
-    files = sorted(args.input.rglob("*.wav"))
+    files = sorted(p for p in args.input.rglob("*") if p.suffix.lower() == ".wav" and p.is_file())
 
     if not files:
         parser.error(f"В каталоге {args.input} и его подкаталогах нет WAV-файлов")
@@ -266,14 +249,11 @@ def main() -> None:
     if not args.demand_wav:
         print("Только белый и розовый шум. Для STRAFFIC укажите --demand-wav.")
     try:
-        run_experiment(files, args.output, levels, args.demand_wav)
+        run_experiment(files, args.output, args.snr, args.demand_wav)
     except (OSError, sf.LibsndfileError, ValueError, NoUsableWindowsError) as exc:
         parser.error(str(exc))
     except NotImplementedError as exc:
-        parser.exit(
-            2,
-            f"Для эксперимента нужен спектральный фильтр: {exc}\n",
-        )
+        parser.error(f"Для эксперимента нужен спектральный фильтр: {exc}")
 
 
 if __name__ == "__main__":
