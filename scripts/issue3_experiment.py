@@ -143,8 +143,6 @@ def filter_pair(
     pauses = []
     try:
         pauses = noise_pauses(noisy.copy(), sr)
-        if not pauses:
-            raise NoPausesError("VAD не нашёл пригодных пауз")
         return first, apply_filter(pauses), pauses, ""
     except (NoPausesError, NoUsableWindowsError) as exc:
         return first, None, pauses, str(exc)
