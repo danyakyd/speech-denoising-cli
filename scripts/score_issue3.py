@@ -1,7 +1,4 @@
-"""Распознаем чистые, зашумлённые и обработанные WAV одной моделью faster-whisper.
-Для расчёта WER нужны эталонные расшифровки (проверенные человеком).
-Автоматические расшифровки используются как результаты распознавания.
-"""
+"""Распознавание всех версий WAV одной моделью и сравнение с проверенными эталонами."""
 
 from __future__ import annotations
 
@@ -15,22 +12,24 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import fmean
 
+from scripts.issue3_common import METHODS, VARIANTS, write_csv
+
+QUALITY = ("pesq", "stoi")
+QUALITY_FIELDS = ("pesq_noisy", "stoi_noisy", "pesq_output", "stoi_output")
+MIX_FIELDS = ("input_snr_db_measured", "noise_file", "noise_start_sample", "noise_length_samples")
+CONDITION = ("noise_type", "snr_db")
+SCORES = ("word_errors", "reference_words", "wer", *QUALITY)
+MAX_PLOTS = 10
+
 
 def normalize(text: str) -> list[str]:
-    """Приводит текст к списку токенов для сравнения.
-    Нормализует символы юникод, переводит текст в нижний регистр,
-    заменяет «ё» на «е» и выделяет последовательности букв, цифр
-    и знаков подчёркивания.
-    """
+    """Применяет одинаковую нормализацию к гипотезе и эталону."""
     text = unicodedata.normalize("NFKC", text).lower().replace("ё", "е")
-    return re.findall(r"[\w]+", text, flags=re.UNICODE)
+    return re.findall(r"\w+", text)
 
 
 def word_errors(reference: str, hypothesis: str) -> tuple[int, int]:
-    """Возвращает минимальное число словесных правок и число слов в эталоне.
-    Динамическое программирование находит минимальную сумму вставок,
-    удалений и замен. WER равен этому числу, делённому на длину эталона.
-    """
+    """Число вставок, удалений и замен по Левенштейну и длина эталона в словах."""
     ref, hyp = normalize(reference), normalize(hypothesis)
     if not ref:
         raise ValueError("Поле reference_text должно содержать хотя бы одно слово")
@@ -45,75 +44,67 @@ def word_errors(reference: str, hypothesis: str) -> tuple[int, int]:
 
 
 def load_refs(path: Path) -> dict[str, str]:
-    """Загружает эталонные расшифровки из CSV по идентификаторам записей.
-    Проверяет наличие столбцов sample_id и reference_text.
-    Строки с пустой расшифровкой исключаются из расчёта WER.
-    """
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        rows = csv.DictReader(f)
-        fields = rows.fieldnames or []
-        if "sample_id" not in fields or "reference_text" not in fields:
-            raise SystemExit(
-                "В CSV с эталонными расшифровками нужны столбцы "
-                "sample_id и reference_text"
-            )
-        refs = {r["sample_id"]: r["reference_text"].strip() for r in rows}
-    return {k: v for k, v in refs.items() if v}
-
-
-def write_csv(path: Path, fields: list[str], rows: list[dict]) -> None:
-    """Записывает строки в CSV с заданным порядком столбцов."""
-    with path.open("w", encoding="utf-8-sig", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-VARIANTS = ("clean", "noisy", "first_0p5s", "vad_pauses")
-QUALITY_FIELDS = ("pesq_noisy", "stoi_noisy", "pesq_output", "stoi_output")
-MIX_FIELDS = ("input_snr_db_measured", "noise_file", "noise_start_sample", "noise_length_samples")
+    """Проверяет CSV до загрузки модели. Пустые расшифровки не участвуют в WER."""
+    refs = {}
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        rows = csv.DictReader(file)
+        if not {"sample_id", "reference_text"}.issubset(rows.fieldnames or []):
+            raise ValueError("В CSV нужны столбцы sample_id и reference_text")
+        for row in rows:
+            sample = (row["sample_id"] or "").strip()
+            text = row["reference_text"]
+            if not sample or sample in refs:
+                raise ValueError(f"Строка {rows.line_num}: пустой или повторный sample_id '{sample}'")
+            if text is None or None in row or (text.strip() and not normalize(text)):
+                raise ValueError(f"Строка {rows.line_num}: проверьте CSV и поле reference_text")
+            refs[sample] = text.strip()
+    return {sample: text for sample, text in refs.items() if text}
 
 
 def load_metrics(path: Path) -> dict:
-    """Индексирует оба метода отдельно для каждой фразы, типа шума и SNR."""
+    """Индексирует измерения по фразе, шуму, SNR и методу."""
     if not path.exists():
         return {}
+    metrics = {}
     with path.open(encoding="utf-8-sig", newline="") as file:
-        return {
-            (r["sample_id"], r["noise_type"], r["snr_db_requested"], r["method"]): r
-            for r in csv.DictReader(file)
-        }
+        rows = csv.DictReader(file)
+        fields = ("sample_id", "noise_type", "snr_db_requested", "method")
+        if not {*fields, "status"}.issubset(rows.fieldnames or []):
+            raise ValueError(f"В {path} отсутствуют обязательные столбцы")
+        for row in rows:
+            key = tuple(row[k] for k in fields)
+            if key in metrics:
+                raise ValueError(f"Повторное измерение в {path}: {key}")
+            metrics[key] = row
+    return metrics
 
 
 def paired_quality(first: dict, vad: dict) -> dict:
-    """Возвращает PESQ и STOI только для двух полных результатов с общей смесью."""
+    """Проверяет, что обе пары оценок получены для одной смеси."""
+    def scores(row, suffix):
+        return tuple(float(row[f"{metric}_{suffix}"]) for metric in QUALITY)
+
     try:
-        values = {
-            "noisy": (float(first["pesq_noisy"]), float(first["stoi_noisy"])),
-            "first_0p5s": (float(first["pesq_output"]), float(first["stoi_output"])),
-            "vad_pauses": (float(vad["pesq_output"]), float(vad["stoi_output"])),
-        }
-        if values["noisy"] != (float(vad["pesq_noisy"]), float(vad["stoi_noisy"])):
+        values = {"noisy": scores(first, "noisy")}
+        if values["noisy"] != scores(vad, "noisy"):
             return {}
+        for method, row in zip(METHODS, (first, vad)):
+            values[method] = scores(row, "output")
     except (KeyError, TypeError, ValueError):
         return {}
-    if not all(math.isfinite(x) for pair in values.values() for x in pair):
-        return {}
-    return values
+    return values if all(math.isfinite(x) for pair in values.values() for x in pair) else {}
 
 
 def matched_samples(index: dict, counts: dict, metrics: dict) -> tuple[list[dict], list[dict]]:
-    """Отбирает записи один раз для сводки, прослушивания и анализа расхождений."""
-    with_quality = any(
-        r.get(k) not in (None, "") for r in metrics.values() for k in QUALITY_FIELDS
-    )
+    """Один отбор полных четвёрок для всех отчётов и примеров."""
+    with_quality = any(row.get(k) for row in metrics.values() for k in QUALITY_FIELDS)
     if not with_quality:
         print("Нет PESQ/STOI. Сводка содержит только WER.")
+
     rows, candidates = [], []
     for sample, noise, snr, variant in sorted(counts):
         if variant != "noisy":
             continue
-
         clean = (sample, "", "", "clean")
         noisy, first, vad = [(sample, noise, snr, method) for method in VARIANTS[1:]]
         keys = (clean, noisy, first, vad)
@@ -128,252 +119,175 @@ def matched_samples(index: dict, counts: dict, metrics: dict) -> tuple[list[dict
         if with_quality and not quality:
             continue
 
-        for key in keys:
-            errors, words = counts[key]
-            pesq, stoi = quality.get(key[3], ("", ""))
-            rows.append({
-                "sample_id": sample,
-                "noise_type": noise,
-                "snr_db": snr,
-                "variant": key[3],
-                "word_errors": errors,
-                "reference_words": words,
-                "wer": round(errors / words, 6),
-                "pesq": pesq,
-                "stoi": stoi,
-            })
-
+        case = {"sample_id": sample, "noise_type": noise, "snr_db": snr}
         noisy_errors, words = counts[noisy]
-        for key in (first, vad):
-            delta = counts[key][0] - noisy_errors
-            outcome = "improved" if delta < 0 else "worsened" if delta > 0 else "unchanged"
+        if any(counts[key][1] != words for key in keys):
+            continue
+        for key in keys:
+            method = key[3]
+            errors, _ = counts[key]
+            wer = round(errors / words, 6)
+            pesq, stoi = quality.get(method, ("", ""))
+            rows.append({
+                **case, "variant": method, "word_errors": errors, "reference_words": words,
+                "wer": wer, "pesq": pesq, "stoi": stoi,
+            })
+            if method not in METHODS:
+                continue
+            delta = errors - noisy_errors
+            improved = [
+                name for name, old, new in zip(QUALITY, quality.get("noisy", ()), (pesq, stoi))
+                if new > old
+            ]
             candidates.append({
-                "sample_id": sample,
-                "noise_type": noise,
-                "snr_db": snr,
-                "method": key[3],
-                "outcome": outcome,
+                **case, "method": method,
+                "outcome": "improved" if delta < 0 else "worsened" if delta > 0 else "unchanged",
                 "wer_change": round(delta / words, 6),
-                "clean_wav": index[clean]["wav"],
-                "noisy_wav": index[noisy]["wav"],
-                "output_wav": index[key]["wav"],
+                "clean_wav": index[clean]["wav"], "noisy_wav": index[noisy]["wav"],
+                "output_wav": index[key]["wav"], "improved_metrics": ";".join(improved),
+                "wer_noisy": round(noisy_errors / words, 6), "wer_output": wer,
             })
     return rows, candidates
 
 
 def summarize(rows: list[dict]) -> list[dict]:
-    """Считает WER по всем словам, PESQ и STOI усредняет по тем же записям."""
+    """WER считается по сумме слов, PESQ и STOI усредняются по тем же записям."""
     groups = defaultdict(list)
     for row in rows:
-        groups[row["noise_type"], row["snr_db"], row["variant"]].append(row)
+        groups[row["noise_type"], int(row["snr_db"]), row["variant"]].append(row)
 
     summary = []
     for (noise, snr, variant), group in sorted(groups.items()):
         errors = sum(r["word_errors"] for r in group)
         words = sum(r["reference_words"] for r in group)
         summary.append({
-            "noise_type": noise,
-            "snr_db": snr,
-            "variant": variant,
-            "samples": len(group),
-            "word_errors": errors,
-            "reference_words": words,
-            "wer": round(errors / words, 6),
+            "noise_type": noise, "snr_db": str(snr), "variant": variant, "samples": len(group),
+            "word_errors": errors, "reference_words": words, "wer": round(errors / words, 6),
             "pesq": round(fmean(r["pesq"] for r in group), 4) if group[0]["pesq"] != "" else "",
             "stoi": round(fmean(r["stoi"] for r in group), 4) if group[0]["stoi"] != "" else "",
         })
     return summary
 
 
-def main() -> None:
-    """Распознаёт все варианты записей одной моделью с одинаковыми настройками.
-    Всегда сохраняет результаты распознавания. При наличии эталонов
-    считает WER, формирует сводку и подбирает примеры для прослушивания.
-    Если в таблице есть PESQ и STOI, ищет случаи, когда хотя бы одна из
-    этих метрик выросла, а WER ухудшился, и строит до десяти спектрограмм.
-    """
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument(
-        "results", type=Path,
-        help="каталог с результатами прогона issue3_experiment.py",
-    )
-    ap.add_argument(
-        "--references", type=Path,
-        help="CSV с проверенными эталонами. Без него сохраняются только результаты распознавания",
-    )
-    ap.add_argument(
-        "--model", default="small",
-        help="имя или путь к модели faster-whisper, общей для всех вариантов",
-    )
-    ap.add_argument("--language", default="ru", help="код языка записей (по умолчанию ru)")
-    ap.add_argument("--device", default="cpu", help="устройство для распознавания (по умолчанию cpu)")
-    ap.add_argument(
-        "--compute-type", default="int8",
-        help="тип вычислений модели (по умолчанию int8)",
-    )
-    args = ap.parse_args()
+def plot_example(output: Path, row: dict) -> None:
+    """Показывает три спектрограммы с общей шкалой интенсивности."""
+    import matplotlib.pyplot as plt
+    import numpy as np
+    import soundfile as sf
 
+    sample, noise, snr, method = (row[k] for k in ("sample_id", *CONDITION, "method"))
+    noise_label = {"white": "белый шум", "pink": "розовый шум", "straffic": "DEMAND STRAFFIC"}
+    method_label = {"first_0p5s": "первые 0,5 с", "vad_pauses": "паузы VAD"}
+    fig, axes = plt.subplots(3, 1, figsize=(10, 7), constrained_layout=True, sharex=True)
+    try:
+        labels = ("Чистая запись", "Зашумлённая запись", "После шумоподавления")
+        for ax, label, key in zip(axes, labels, ("clean_wav", "noisy_wav", "output_wav")):
+            audio, sr = sf.read(row[key])
+            # Нулевая энергия во время паузы даёт −∞ дБ.
+            with np.errstate(divide="ignore"):
+                ax.specgram(audio, NFFT=512, Fs=sr, noverlap=384, cmap="magma")
+            ax.set(title=label, ylabel="Частота, Гц")
+        peak = max(ax.images[0].get_clim()[1] for ax in axes)
+        for ax in axes:
+            ax.images[0].set_clim(peak - 80, peak)
+        axes[-1].set_xlabel("Время, с")
+        fig.suptitle(f"Запись {sample} | {noise_label.get(noise, noise)}, SNR {snr} дБ | "
+                     f"{method_label[method]}")
+        fig.savefig(output / f"divergence_{sample}_{noise}_{snr}_{method}.png", dpi=140)
+    finally:
+        plt.close(fig)
+
+
+def write_reports(output: Path, rows: list[dict], candidates: list[dict]) -> None:
+    """Записывает сводку и выбирает случаи, когда рост PESQ/STOI сопровождается ростом WER."""
+    case = ["sample_id", *CONDITION]
+    write_csv(output / "paired_metrics.csv", [*case, "variant", *SCORES], rows)
+    write_csv(output / "wer_summary.csv", [*CONDITION, "variant", "samples", *SCORES], summarize(rows))
+    write_csv(
+        output / "listening_candidates.csv",
+        [*case, "method", "outcome", "wer_change", "clean_wav", "noisy_wav", "output_wav"],
+        candidates,
+    )
+    divergences = [c for c in candidates if c["outcome"] == "worsened" and c["improved_metrics"]]
+    write_csv(
+        output / "divergence_examples.csv",
+        [*case, "method", "improved_metrics", "wer_noisy", "wer_output", "output_wav"],
+        divergences,
+    )
+    examples = divergences[:MAX_PLOTS]
+    for example in examples:
+        plot_example(output, example)
+    stats = {"count": len(divergences), "plots_written": len(examples)}
+    (output / "divergence_summary.json").write_text(json.dumps(stats, indent=2), encoding="utf-8")
+    print(f"Полных сравнений — {len(rows) // len(VARIANTS)}. Расхождений — {len(divergences)}. "
+          f"Спектрограмм — {len(examples)}.")
+
+
+def recordings(results: Path) -> dict:
+    """Находит WAV каждого варианта, включая записи без результата VAD."""
+    paths = {(p.stem, "", "", "clean"): p for p in sorted(results.glob("clean/*.wav"))}
+    for pattern in ("noisy/*/*.wav", "processed/*/*/*.wav"):
+        for path in sorted(results.glob(pattern)):
+            folder, condition, *_ = path.relative_to(results).parts
+            variant = "noisy" if folder == "noisy" else path.parent.name
+            match = re.fullmatch(r"(.+)_snr(-?\d+)", condition)
+            if match and (folder == "noisy" or variant in METHODS):
+                noise, snr = match.groups()
+                paths[path.stem, noise, snr, variant] = path
+    return paths
+
+
+def main() -> None:
+    """Распознаёт каждую версию один раз с одинаковыми настройками."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("results", type=Path, help="каталог прогона issue3_experiment.py")
+    parser.add_argument("--references", type=Path, help="CSV с проверенными эталонами для WER")
+    parser.add_argument("--model", default="small", help="имя или путь к модели faster-whisper")
+    parser.add_argument("--language", default="ru", help="код языка записей (по умолчанию ru)")
+    parser.add_argument("--device", default="cpu", help="устройство для распознавания")
+    parser.add_argument("--compute-type", default="int8", help="тип вычислений модели")
+    args = parser.parse_args()
+    output = args.results
+    paths = recordings(output)
+    if not paths:
+        parser.error(f"В каталоге {output} нет WAV эксперимента")
+    try:
+        refs = load_refs(args.references) if args.references else {}
+        metrics = load_metrics(output / "metrics.csv") if refs else {}
+    except (OSError, ValueError, csv.Error) as exc:
+        parser.error(str(exc))
+    if refs and not any(k[0] in refs for k in paths):
+        parser.error("Ни один sample_id с эталоном не совпадает с записями эксперимента")
     try:
         from faster_whisper import WhisperModel
-    except ImportError as e:
-        raise SystemExit(
-            "Установите faster-whisper командой pip install faster-whisper"
-        ) from e
+    except ImportError:
+        parser.error("Установите faster-whisper командой pip install faster-whisper")
 
     model = WhisperModel(args.model, device=args.device, compute_type=args.compute_type)
-    refs = load_refs(args.references) if args.references else {}
-    variants: list[tuple[str, Path, str, str, str]] = []
-
-    for p in sorted((args.results / "clean").glob("*.wav")):
-        variants.append((p.stem, p, "clean", "", ""))
-    for p in sorted((args.results / "noisy").glob("*/*.wav")):
-        cond = p.parent.name
-        noise, _, snr = cond.partition("_snr")
-        variants.append((p.stem, p, "noisy", noise, snr))
-    for p in sorted((args.results / "processed").glob("*/*/*.wav")):
-        cond, method = p.parent.parent.name, p.parent.name
-        noise, _, snr = cond.partition("_snr")
-        variants.append((p.stem, p, method, noise, snr))
-
-    hypotheses = []
-    counts = {}
-    for sample, path, variant, noise, snr in variants:
-        segs, _ = model.transcribe(
-            str(path), language=args.language, beam_size=5, vad_filter=False
-        )
-        text = " ".join(s.text.strip() for s in segs).strip()
-        score = ""
+    index, counts = {}, {}
+    for key, path in paths.items():
+        sample, noise, snr, variant = key
+        segments, _ = model.transcribe(str(path), language=args.language, beam_size=5, vad_filter=False)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        row = {
+            "sample_id": sample, "variant": variant, "noise_type": noise, "snr_db": snr,
+            "wav": path.as_posix(), "hypothesis": text, "wer": "",
+        }
         if sample in refs:
             errors, words = word_errors(refs[sample], text)
-            counts[sample, noise, snr, variant] = (errors, words)
-            score = round(errors / words, 6)
+            counts[key] = errors, words
+            row.update(wer=round(errors / words, 6), word_errors=errors, reference_words=words)
+        index[key] = row
 
-        hypotheses.append({
-            "sample_id": sample,
-            "variant": variant,
-            "noise_type": noise,
-            "snr_db": snr,
-            "wav": path.as_posix(),
-            "hypothesis": text,
-            "wer": score,
-        })
-
-    args.results.mkdir(parents=True, exist_ok=True)
-    fields = list(hypotheses[0]) if hypotheses else [
-        "sample_id", "variant", "noise_type", "snr_db", "wav", "hypothesis", "wer",
-    ]
-    write_csv(args.results / "asr_transcripts.csv", fields, hypotheses)
-
-    if refs:
-        write_csv(args.results / "wer.csv", fields, hypotheses)
-        hyp_index = {
-            (r["sample_id"], r["noise_type"], r["snr_db"], r["variant"]): r
-            for r in hypotheses
-        }
-        metric_index = load_metrics(args.results / "metrics.csv")
-        matched, candidates = matched_samples(hyp_index, counts, metric_index)
-        scores = ["word_errors", "reference_words", "wer", "pesq", "stoi"]
-        write_csv(
-            args.results / "paired_metrics.csv",
-            ["sample_id", "noise_type", "snr_db", "variant", *scores],
-            matched,
-        )
-        write_csv(
-            args.results / "wer_summary.csv",
-            ["noise_type", "snr_db", "variant", "samples", *scores],
-            summarize(matched),
-        )
-        write_csv(
-            args.results / "listening_candidates.csv",
-            ["sample_id", "noise_type", "snr_db", "method", "outcome", "wer_change",
-             "clean_wav", "noisy_wav", "output_wav"],
-            candidates,
-        )
-
-        divergences = []
-        for candidate in candidates:
-            if candidate["outcome"] != "worsened":
-                continue
-            sample, noise = candidate["sample_id"], candidate["noise_type"]
-            snr, method = candidate["snr_db"], candidate["method"]
-            key = (sample, noise, snr, method)
-            m = metric_index.get(key, {})
-            out = hyp_index[key]
-            noisy_h = hyp_index[sample, noise, snr, "noisy"]
-            metric_names = [
-                k for k in ("pesq", "stoi")
-                if m.get(f"{k}_output") and m.get(f"{k}_noisy")
-                and float(m[f"{k}_output"]) > float(m[f"{k}_noisy"])
-            ]
-            if metric_names:
-                divergences.append({
-                    "sample_id": sample,
-                    "noise_type": noise,
-                    "snr_db": snr,
-                    "method": method,
-                    "improved_metrics": ";".join(metric_names),
-                    "wer_noisy": noisy_h["wer"],
-                    "wer_output": out["wer"],
-                    "output_wav": out["wav"],
-                })
-                if len(divergences) <= 10:
-                    import matplotlib.pyplot as plt
-                    import soundfile as sf
-
-                    clean_path = args.results / "clean" / f"{sample}.wav"
-                    noisy_path = args.results / "noisy" / f"{noise}_snr{snr}" / f"{sample}.wav"
-                    out_path = Path(out["wav"])
-                    signals = [
-                        ("Чистая запись", *sf.read(clean_path)),
-                        ("Зашумлённая запись", *sf.read(noisy_path)),
-                        ("После шумоподавления", *sf.read(out_path)),
-                    ]
-                    noise_label = {
-                        "white": "белый шум",
-                        "pink": "розовый шум",
-                        "straffic": "уличный шум DEMAND STRAFFIC",
-                    }.get(noise, noise)
-                    method_label = {
-                        "first_0p5s": "оценка по первым 0,5 с",
-                        "vad_pauses": "оценка по паузам VAD",
-                    }.get(method, method)
-
-                    fig, axes = plt.subplots(3, 1, figsize=(10, 7), constrained_layout=True)
-                    for ax, (label, y, sr) in zip(axes, signals):
-                        ax.specgram(y, NFFT=512, Fs=sr, noverlap=384, cmap="magma")
-                        ax.set_title(label)
-                        ax.set_ylabel("Частота, Гц")
-                    axes[-1].set_xlabel("Время, с")
-                    fig.suptitle(f"Запись {sample} | {noise_label}, SNR {snr} дБ | {method_label}")
-                    fig.savefig(
-                        args.results / f"divergence_{sample}_{noise}_{snr}_{method}.png",
-                        dpi=140,
-                    )
-                    plt.close(fig)
-
-        write_csv(
-            args.results / "divergence_examples.csv",
-            ["sample_id", "noise_type", "snr_db", "method", "improved_metrics",
-             "wer_noisy", "wer_output", "output_wav"],
-            divergences,
-        )
-        plots_written = min(10, len(divergences))
-        (args.results / "divergence_summary.json").write_text(
-            json.dumps({"count": len(divergences), "plots_written": plots_written}, indent=2),
-            encoding="utf-8",
-        )
-        print(f"Полных сравнений по условиям шума — {len(matched) // len(VARIANTS)}.")
-        scored = sum(r["wer"] != "" for r in hypotheses)
-        print(f"Число вариантов с рассчитанным WER — {scored}. Таблица: {args.results / 'wer.csv'}")
-        print(
-            f"Случаев, где PESQ или STOI выросли, а WER ухудшился: {len(divergences)}. "
-            f"Список сохранён в divergence_examples.csv. Спектрограмм сохранено: {plots_written}."
-        )
-    else:
-        print(
-            "Эталонные расшифровки не указаны или пусты. "
-            f"Результаты распознавания сохранены в {args.results / 'asr_transcripts.csv'}."
-        )
+    fields = ["sample_id", "variant", *CONDITION, "wav", "hypothesis", "wer"]
+    write_csv(output / "asr_transcripts.csv", fields, index.values())
+    if not counts:
+        print(f"Нет эталонов. Гипотезы сохранены в {output / 'asr_transcripts.csv'}.")
+        return
+    scored = (index[key] for key in counts)
+    write_csv(output / "wer.csv", [*fields, "word_errors", "reference_words"], scored)
+    print(f"Вариантов с WER — {len(counts)}. Таблица {output / 'wer.csv'}")
+    write_reports(output, *matched_samples(index, counts, metrics))
 
 
 if __name__ == "__main__":
