@@ -39,7 +39,12 @@ def first_window(audio, sr: int, seconds: float = 0.5) -> list[Segment]:
     return [Segment(0, min(int(seconds * sr), len(audio)))]
 
 
-def run_denoise(file: str, out: str, noise_window: str = "vad") -> int:
+def run_denoise(
+    file: str,
+    out: str,
+    noise_window: str = "vad",
+    strength: float = 1.0,
+) -> int:
     """Полный конвейер: чтение → интервалы шума → фильтр → запись (issue #4)."""
     audio, sr = read_input(file)
 
@@ -53,12 +58,18 @@ def run_denoise(file: str, out: str, noise_window: str = "vad") -> int:
     print(f"Оценка шума ({noise_window}): {len(intervals)} интервал(ов), "
           f"{sum(s.n_samples for s in intervals) / sr:.2f} с")
 
-    from .spectral import spectral_subtraction  # блок Екатерины (issue #1)
+    from .spectral import NoUsableWindowsError, spectral_subtraction
 
     try:
-        cleaned = spectral_subtraction(audio, sr, intervals)
-    except NotImplementedError:
-        fail("спектральное вычитание ещё не реализовано (issue #1, Екатерина)")
+        cleaned = spectral_subtraction(
+            audio,
+            sr,
+            intervals,
+            strength=strength,
+        )
+    except (NoUsableWindowsError, ValueError) as e:
+        fail(str(e))
+
     if len(cleaned) != len(audio):
         fail("фильтр вернул сигнал другой длины — нарушен контракт первой версии")
     save_wav(out, cleaned, sr)
@@ -129,7 +140,22 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("-o", "--out", required=True, help="куда сохранить результат (WAV)")
     d.add_argument("--noise-window", choices=["vad", "first"], default="vad",
                    help="где оценивать шум: паузы VAD или первые 0,5 с")
-    d.set_defaults(func=lambda a: run_denoise(a.file, a.out, a.noise_window))
+
+    d.add_argument(
+        "--strength",
+        type=float,
+        default=1.0,
+        help="сила спектрального вычитания (>= 0, по умолчанию 1)",
+    )
+
+    d.set_defaults(
+        func=lambda a: run_denoise(
+            a.file,
+            a.out,
+            noise_window=a.noise_window,
+            strength=a.strength,
+        )
+    )
 
     args = p.parse_args(argv)
     return args.func(args)
