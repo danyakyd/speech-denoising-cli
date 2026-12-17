@@ -17,9 +17,13 @@ def plot_segments(
     sr: int,
     speech: list[Segment],
     pauses: list[Segment],
-    out_path: str,
-) -> None:
-    """Рисует сигнал с подсветкой речи (синий) и пауз-кандидатов (красный)."""
+    out_path: str | None = None,
+):
+    """Рисует сигнал с подсветкой речи (синий) и пауз-кандидатов (красный).
+
+    Возвращает matplotlib-фигуру (для Streamlit); если задан out_path —
+    дополнительно сохраняет картинку в файл (для CLI и отчётов).
+    """
     t = np.arange(len(audio)) / sr
     fig, ax = plt.subplots(figsize=(12, 3))
     ax.plot(t, audio, lw=0.3, color="#4477aa")
@@ -35,5 +39,6 @@ def plot_segments(
     ax.set_xlabel("время, с")
     ax.set_ylabel("амплитуда")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=150)
-    plt.close(fig)
+    if out_path:
+        fig.savefig(out_path, dpi=150)
+    return fig

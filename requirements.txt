@@ -6,5 +6,8 @@ scipy
 soundfile
 matplotlib
 
+# демо-интерфейс (app.py)
+streamlit
+
 # позже, блок Данила:
 # faster-whisper
