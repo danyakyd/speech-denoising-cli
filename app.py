@@ -49,8 +49,8 @@ NOISE_SHORT = {
 # Уровни SNR — как в эксперименте issue #3 (по умолчанию у Данила).
 SNR_LEVELS = (0, 5, 10)
 
-st.set_page_config(page_title="Шумоподавление речи", page_icon="🎧", layout="wide")
-st.title("🎧 Шумоподавление речи с VAD")
+st.set_page_config(page_title="Шумоподавление речи", layout="wide")
+st.title("Шумоподавление речи с VAD")
 st.caption("Конвейер: WAV → Silero VAD → паузы для оценки шума → спектральное вычитание")
 
 
@@ -259,7 +259,7 @@ for snr in SNR_LEVELS:
                 cases[(kind, snr)] = case
                 st.audio(to_wav_bytes(case[1]))
             except ValueError as e:
-                st.caption(f"⚠️ {e}")
+                st.caption(f"Не удалось: {e}")
 
 # ---------------------------------------------------------------------------
 # 3. Обработанные варианты: два способа оценки шума
@@ -286,7 +286,7 @@ for kind in kinds:
             st.audio(to_wav_bytes(first))
             st.caption("шум по паузам VAD")
             if vad is None:
-                st.caption(f"⚠️ {note}")
+                st.caption(note)
             else:
                 st.audio(to_wav_bytes(vad))
                 st.caption(f"пауз для оценки шума: {n_pauses} шт.")
