@@ -1,6 +1,7 @@
 # VAD и аудио
 torch
 silero-vad>=6
+onnxruntime
 numpy
 scipy
 soundfile
