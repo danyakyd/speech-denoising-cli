@@ -10,5 +10,7 @@ matplotlib
 # демо-интерфейс (app.py)
 streamlit
 
-# позже, блок Данила:
-# faster-whisper
+# Метрики для демо
+pystoi
+pesq==0.0.4
+faster-whisper
