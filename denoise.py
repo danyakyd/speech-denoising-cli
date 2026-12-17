@@ -18,9 +18,22 @@ def main() -> int:
     p.add_argument("-o", "--out", required=True, help="выходной WAV")
     p.add_argument("--noise-window", choices=["vad", "first"], default="vad",
                    help="где оценивать шум: паузы VAD или первые 0,5 с")
-    args = p.parse_args()
-    return run_denoise(args.file, args.out, args.noise_window)
 
+    p.add_argument(
+        "--strength",
+        type=float,
+        default=1.0,
+        help="сила спектрального вычитания (>= 0, по умолчанию 1)",
+    )
+
+    args = p.parse_args()
+
+    return run_denoise(
+        args.file,
+        args.out,
+        noise_window=args.noise_window,
+        strength=args.strength,
+    )
 
 if __name__ == "__main__":
     raise SystemExit(main())
