@@ -29,6 +29,9 @@ python3 -m venv .venv
 .venv/bin/python denoise.py input.wav -o output.wav                       # шум по паузам VAD
 .venv/bin/python denoise.py input.wav -o output.wav --noise-window first  # по первым 0,5 с
 ```
+Параметр `--strength` задаёт силу спектрального вычитания, по умолчанию — `1.0`.
+
+[Описание фильтра и результаты проверок](docs/issue1_spectral_filter.md).
 
 Разметка речи и пауз с графиком и JSON — проверка границ речи на записях (issue #2):
 
@@ -45,7 +48,7 @@ python3 -m venv .venv
 | `denoise.py` | точка входа первой версии |
 | `speech_denoise/io.py` | чтение/запись WAV, приведение к моно 16 кГц |
 | `speech_denoise/vad.py` | Silero VAD и выбор пауз в отсчётах `[start, end)` |
-| `speech_denoise/spectral.py` | спектральное вычитание — блок Екатерины (issue #1), пока контракт-заглушка |
+| `speech_denoise/spectral.py` | спектральное вычитание с оценкой шума по заданным паузам |
 | `speech_denoise/cli.py`, `speech_denoise/plot.py` | связка конвейера, CLI и визуализация разметки |
 
 ## Шумы для эксперимента (предложение, к issue #3)
@@ -60,7 +63,7 @@ python3 -m venv .venv
 - [x] Чтение/запись WAV, приведение к моно 16 кГц — `speech_denoise/io.py`
 - [x] VAD и паузы с отступом от границ речи — `speech_denoise/vad.py` (issue #2)
 - [x] Каркас CLI с понятными сообщениями об ошибках — `denoise.py` (issue #4)
-- [ ] Спектральное вычитание — issue #1 (Екатерина)
+- [x] Спектральное вычитание — issue #1 (Екатерина)
 - [ ] Записи, шумы, WER — issue #3 (Данил)
 
 ## Эксперимент
