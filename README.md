@@ -282,7 +282,7 @@ PESQ (Perceptual Evaluation of Speech Quality) оценивает качеств
 
 - Екатерина — спектральное шумоподавление.
 - Настя — поиск пауз с VAD и интерфейсы CLI и streamlit.
-- Данил — базовый вариант оценки шума и эксперимент.
+- Данил — генерация белого, розового шума, зашумление оригинальных записей белым, розовым, уличным шумом; оценки шума, сравнение двух методов (1 - когда в качесте бейзлайна берется первые 0,5 секунд; 2 - паузы, выделенные VAD-ом) и расчёт WER, PESQ и STOI.
 
 Чеклисты и критерии готовности находятся в разделе [Issues](https://github.com/mrpeet21/speech-denoising-cli/issues).
 
@@ -305,6 +305,5 @@ PESQ (Perceptual Evaluation of Speech Quality) оценивает качеств
 ## Задачи и статус
 
 - [x] [№1](https://github.com/mrpeet21/speech-denoising-cli/issues/1) — Екатерина реализовала спектральное вычитание.
-- [x] [№2](https://github.com/mrpeet21/speech-denoising-cli/issues/2) и [№4](https://github.com/mrpeet21/speech-denoising-cli/issues/4) — Настя реализовала VAD, CLI и демо Streamlit.
-- [x] [Скрипты эксперимента](https://github.com/mrpeet21/speech-denoising-cli/pull/5) — Данил (`danyakyd`) добавил генерацию смесей, сравнение двух методов и расчёт WER, PESQ и STOI.
-- [ ] [№3](https://github.com/mrpeet21/speech-denoising-cli/issues/3) — собрать по пять фраз от каждого участника, включая записи с начальной паузой и без неё. Подготовить итоговую таблицу WER и примеры для прослушивания.
+- [x] [№2](https://github.com/mrpeet21/speech-denoising-cli/issues/2) и [№4](https://github.com/mrpeet21/speech-denoising-cli/issues/4) — Анастасия реализовала VAD, CLI и демо Streamlit.
+- [x] [Скрипты эксперимента](https://github.com/mrpeet21/speech-denoising-cli/pull/5) — Даниил (`danyakyd`) добавил генерацию шумов, сравнение двух методов и расчёт WER, PESQ и STOI.
