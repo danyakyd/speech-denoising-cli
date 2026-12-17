@@ -372,22 +372,21 @@ with st.spinner("Сравниваю записи с оригиналом…"):
             jobs.append((key, row, wav, hashlib.sha256(wav).hexdigest()))
 
 table = st.empty()
-st.caption("Прочерк означает, что оценка не рассчитана. Для WER выберите условие или запустите все строки.")
+st.caption("При первом открытии демо WER считается автоматически. После изменения настроек запустите расчёт кнопкой. Прочерк — нет оценки. WER может превышать 100% из-за вставок слов.")
 hypotheses = st.session_state.setdefault("asr_texts", {})
 def render_scores():
     for _, row, _, digest in jobs:
         if has_ref and digest in hypotheses:
             errors, words = word_errors(transcript, hypotheses[digest])
             row["WER, % ↓"] = round(100 * errors / words, 2)
-    table.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", height=38 + 35 * len(rows),
-                    column_config={c: st.column_config.NumberColumn(format=fmt) for c, fmt in
-                                   [("WER, % ↓", "%.2f"), ("PESQ ↑", "%.3f"), ("STOI ↑", "%.4f"), ("SNR, дБ ↑", "%.2f")]})
+    table.dataframe(pd.DataFrame(rows).style.format({"WER, % ↓": "{:.2f}", "PESQ ↑": "{:.3f}",
+                    "STOI ↑": "{:.4f}", "SNR, дБ ↑": "{:.2f}"}, na_rep="—"), hide_index=True, width="stretch", height=38 + 35 * len(rows))
 
 render_scores()
 auto = uploaded is None and "auto_wer_started" not in st.session_state
 if has_ref and (run_all or run_one or auto):
     st.session_state.auto_wer_started = True
-    pending = [job for job in jobs if (run_all or job[0] == selected) and job[3] not in hypotheses]
+    pending = [job for job in jobs if (auto or run_all or job[0] == selected) and job[3] not in hypotheses]
     if pending:
         progress = st.progress(0, text="Распознаю речь…")
         try:
