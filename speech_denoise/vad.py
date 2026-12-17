@@ -41,15 +41,27 @@ class NoPausesError(RuntimeError):
     """В записи не нашлось пауз, пригодных для оценки шума."""
 
 
+_SILERO_MODEL = None
+
+
+def _silero_model():
+    """Загружает модель Silero один раз на процесс, а не при каждом вызове."""
+    global _SILERO_MODEL
+    if _SILERO_MODEL is None:
+        from silero_vad import load_silero_vad
+
+        _SILERO_MODEL = load_silero_vad()
+    return _SILERO_MODEL
+
+
 def speech_segments(audio: np.ndarray, sr: int = TARGET_SR) -> list[Segment]:
     """Интервалы речи по Silero VAD — в отсчётах входного сигнала."""
     import torch
-    from silero_vad import get_speech_timestamps, load_silero_vad
+    from silero_vad import get_speech_timestamps
 
-    model = load_silero_vad()
     ts = get_speech_timestamps(
         torch.from_numpy(audio.astype(np.float32)),
-        model,
+        _silero_model(),
         sampling_rate=sr,
         return_seconds=True,
     )
