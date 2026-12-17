@@ -50,7 +50,7 @@ def _silero_model():
     if _SILERO_MODEL is None:
         from silero_vad import load_silero_vad
 
-        _SILERO_MODEL = load_silero_vad()
+        _SILERO_MODEL = load_silero_vad(onnx=True)
     return _SILERO_MODEL
 
 
