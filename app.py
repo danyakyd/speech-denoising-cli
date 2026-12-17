@@ -112,7 +112,6 @@ def build_case(
     kind: str,
     snr: int,
     strength: float,
-    enhanced: bool,
     margin: float,
     min_pause: float,
     min_total: float,
@@ -142,13 +141,13 @@ def build_case(
     noisy = scaled_clean + scaled_noise
 
     first = spectral_subtraction(noisy.copy(), TARGET_SR, first_window(noisy, TARGET_SR),
-                                 strength=strength, suppress_residual=enhanced)
+                                 strength=strength)
     vad, note, n_pauses = None, "", 0
     try:
         pauses = noise_pauses(noisy.copy(), TARGET_SR, margin=margin,
                               min_pause=min_pause, min_total=min_total)
         n_pauses = len(pauses)
-        vad = spectral_subtraction(noisy.copy(), TARGET_SR, pauses, strength=strength, suppress_residual=enhanced)
+        vad = spectral_subtraction(noisy.copy(), TARGET_SR, pauses, strength=strength)
     except (NoPausesError, NoUsableWindowsError) as e:
         note = str(e)
     return scaled_clean, noisy, first, vad, note, n_pauses
@@ -156,21 +155,12 @@ def build_case(
 
 with st.sidebar:
     st.header("Параметры выбора пауз")
-    margin = st.slider("Отступ от границ речи (margin), с", 0.0, 0.4, 0.15, 0.05,
-                       help="Чтобы в оценку шума не попадали «хвосты» слов")
+    margin = st.slider("Отступ от границ речи (margin), с", 0.0, 0.4, 0.15, 0.05)
     min_pause = st.slider("Минимальная длина паузы, с", 0.1, 1.0, 0.25, 0.05)
-    min_total = st.slider("Минимальная сумма пауз, с", 0.2, 1.0, 0.4, 0.1,
-                          help="Меньше — VAD откажется оценивать шум")
+    min_total = st.slider("Минимальная сумма пауз, с", 0.2, 1.0, 0.4, 0.1)
     st.divider()
     st.header("Фильтр")
-    strength = st.slider("Сила вычитания (strength)", 0.0, 3.0, 1.0, 0.25,
-                         help="Больше 1 — шум убирается сильнее, но могут появиться "
-                              "«музыкальные» искажения; меньше 1 — мягче и тише")
-    enhanced = st.toggle("Подавлять остаточный шум", value=False,
-                         help="Дополнительная маска ослабляет частоты с низким отношением сигнала к шуму. Может приглушать тихие согласные.")
-    st.divider()
-    st.caption("Изменение параметров пересчитывает разметку, зашумление и фильтры.\n\n"
-               "Формат проекта: моно WAV 16 кГц. Всё остальное приводится автоматически.")
+    strength = st.slider("Сила вычитания (strength)", 0.0, 3.0, 1.0, 0.25)
 
 # ---------------------------------------------------------------------------
 # Загрузка: единственное место. Без файла — демо-фраза FLEURS с транскриптом.
@@ -293,7 +283,7 @@ for kind in kinds:
     st.subheader(NOISE_LABELS[kind])
     for snr in SNR_LEVELS:
         try:
-            case = build_case(audio, sample_id, kind, snr, strength, enhanced,
+            case = build_case(audio, sample_id, kind, snr, strength,
                               margin, min_pause, min_total)
         except ValueError as exc:
             st.warning(f"{snr} дБ · {exc}")
@@ -336,7 +326,7 @@ def recognize(wav_bytes):
 
 st.divider()
 st.header("3 · Сравнение WER, STOI и PESQ")
-st.caption("Текущая запись · " + ("с дополнительным подавлением" if enhanced else "спектральное вычитание")
+st.caption("Текущая запись · спектральное вычитание"
            + f" · сила {strength:g}. Для каждого условия сравниваются те же WAV, что в плеерах.")
 st.write("**WER ↓** — ошибки распознавания в процентах. **STOI ↑** — разборчивость. "
          "**PESQ ↑** — качество звучания. **SNR ↑** учитывает и остаточный шум, и искажения речи.")
