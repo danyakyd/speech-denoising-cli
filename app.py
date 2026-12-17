@@ -10,7 +10,11 @@
 функции scripts/issue3_experiment.py, единые с батч-прогоном.
 """
 
+import hashlib
 import io
+import tempfile
+import zipfile
+from urllib.request import urlopen
 import json
 from pathlib import Path
 
@@ -237,11 +241,44 @@ st.download_button("Скачать разметку (JSON)",
 # ---------------------------------------------------------------------------
 # 2. Все зашумлённые варианты: виды шума × уровни SNR
 # ---------------------------------------------------------------------------
+@st.cache_resource(show_spinner="Загружаю уличный шум DEMAND с Zenodo…")
+def ensure_straffic():
+    if STRAFFIC_WAV.is_file():
+        return STRAFFIC_WAV
+    url = "https://zenodo.org/records/1227121/files/STRAFFIC_16k.zip"
+    checksum = hashlib.md5(usedforsecurity=False)
+    with tempfile.TemporaryFile() as archive:
+        with urlopen(url, timeout=45) as response:
+            while chunk := response.read(1024 * 1024):
+                checksum.update(chunk)
+                archive.write(chunk)
+        if checksum.hexdigest() != "2efa87262f272bbf9ba578088e81939c":
+            raise ValueError("Контрольная сумма архива DEMAND не совпала")
+        with zipfile.ZipFile(archive) as source:
+            wav = source.read("STRAFFIC/ch01.wav")
+    STRAFFIC_WAV.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=STRAFFIC_WAV.parent) as tmp:
+        path = Path(tmp) / "ch01.wav"
+        path.write_bytes(wav)
+        path.replace(STRAFFIC_WAV)
+    return STRAFFIC_WAV
+
+
+if not STRAFFIC_WAV.exists() and not COMMONS_WAV.exists():
+    try:
+        ensure_straffic()
+    except (OSError, ValueError, zipfile.BadZipFile, KeyError) as exc:
+        st.warning(f"Не удалось загрузить уличный шум DEMAND ({exc}). "
+                   "Доступны белый и розовый шум.")
+
 kinds = [k for k in (*STREET_FILES, "white", "pink")
          if k not in STREET_FILES or STREET_FILES[k].exists()]
 
 st.divider()
 st.header("2 · Зашумлённые варианты")
+if "straffic" in kinds:
+    st.caption("Улица — [DEMAND, STRAFFIC, канал 1](https://zenodo.org/records/1227121) "
+               "· J. Thiemann, N. Ito, E. Vincent · CC BY. Фрагменты смешаны с речью.")
 st.caption("Исходная запись с добавленным шумом разных видов и уровней "
            f"громкости (SNR {', '.join(f'{s} дБ' for s in SNR_LEVELS)}). "
            "Чем меньше SNR, тем сильнее шум заглушает речь.")
