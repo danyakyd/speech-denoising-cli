@@ -30,6 +30,8 @@ def spectral_subtraction(
     sr: int,
     noise_intervals: list[Segment],
     strength: float = 1.0,
+    *,
+    suppress_residual: bool = False,
 ) -> np.ndarray:
     """ Возвращает очищенный моносигнал исходной длины"""
     if sr != TARGET_SR:
@@ -124,6 +126,16 @@ def spectral_subtraction(
         out=np.zeros_like(magnitude),
         where=magnitude > 0,
     )
+
+    if suppress_residual and strength > 0:
+        # Сглаживаем мощность по 3 частотным полосам и 7 соседним кадрам.
+        # Для шума с рэлеевской амплитудой E[A²] ≈ 4/π · E[A]².
+        from scipy.ndimage import uniform_filter
+
+        local_power = uniform_filter(magnitude ** 2, size=(3, 7))
+        noise_power = uniform_filter(noise_profile ** 2, size=3) * (4 / np.pi)
+        fraction = noise_power[:, None] / np.maximum(local_power, 1e-15)
+        gain *= np.clip(1 - strength * fraction, 0.18, 1)
 
     _, cleaned = istft(
         spectrum * gain,
